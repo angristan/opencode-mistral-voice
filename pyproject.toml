@@ -1,0 +1,20 @@
+[project]
+name = "opencode-mistral-voice"
+version = "0.1.0"
+description = "Use Mistral Voice Agents with the built-in OpenCode iOS Call button"
+requires-python = ">=3.13"
+dependencies = [
+  "aiohttp==3.14.5",
+  "audioop-lts==0.2.2",
+]
+
+[project.optional-dependencies]
+# Manual PCM needs LiveKit and NumPy, without a local microphone or PyAudio.
+live = [
+  "mistralai==3.7.0",
+  "livekit==1.4.0",
+  "numpy==2.5.4",
+]
+
+[tool.ruff]
+line-length = 100

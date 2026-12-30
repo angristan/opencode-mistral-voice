@@ -1,0 +1,13 @@
+__pycache__/
+.venv/
+.ruff_cache/
+.env
+.env.*
+*.pcm
+*.wav
+*.key
+*.pem
+*.log
+.broker.*/
+voice-bridge-key
+voice-bridge-url
