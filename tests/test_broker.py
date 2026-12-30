@@ -16,8 +16,8 @@ from pathlib import Path
 from aiohttp import ClientSession, encode_basic_auth, web
 from aiohttp.test_utils import TestServer
 
-from bridge import SOCKET_PATH, create_app
-from test_bridge import SETUP, audio, mic, receive
+from bridge.server import SOCKET_PATH, create_app
+from tests.fixtures import SETUP, audio, mic, receive
 
 BINARY = os.environ.get("TEST_OPENCODE")
 SEED = "Le mot à retenir est solstice."
@@ -162,7 +162,7 @@ class BrokerTest(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(find_spec("mistralai"), "requires the Mistral SDK")
     async def test_natural_voice_handoff(self):
-        from test_mistral_sdk import simulated_provider
+        from tests.provider import simulated_provider
 
         instructions = "# Role & Objective\n\n# Session So Far\nSynthetic context"
         setup = {**SETUP, "systemInstruction": {"parts": [{"text": instructions}]}}
@@ -318,7 +318,7 @@ class BrokerTest(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(find_spec("mistralai"), "requires the Mistral SDK")
     async def test_broker_to_sdk_with_simulated_phone_and_media(self):
-        from test_mistral_sdk import simulated_provider
+        from tests.provider import simulated_provider
 
         async with simulated_provider() as provider:
             app = create_app(self.key, backend=provider.backend, share_session=True, once=True)

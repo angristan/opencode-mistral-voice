@@ -10,9 +10,9 @@ from unittest.mock import Mock, patch
 from aiohttp import WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
-import gate
-from bridge import SOCKET_PATH, TOKEN_PATH, create_app
-from test_bridge import KEY, SETUP, receive
+from bridge import tailscale
+from bridge.server import SOCKET_PATH, TOKEN_PATH, create_app
+from tests.fixtures import KEY, SETUP, receive
 
 HOST = "100.64.0.1:987"
 HEADERS = {"Host": HOST, "x-goog-api-key": KEY}
@@ -48,7 +48,7 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         path = directory.name + "/tailscaled.sock"
-        self.enterContext(patch.object(gate, "TAILSCALED", path))
+        self.enterContext(patch.object(tailscale, "TAILSCALED", path))
         daemon = web.Application()
         daemon.router.add_get("/localapi/v0/whois", whois)
         runner = web.AppRunner(daemon, access_log=None, handler_cancellation=True)
@@ -57,7 +57,7 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
         await web.UnixSite(runner, path).start()
 
         app = create_app(KEY)
-        app.middlewares.append(gate.middleware(CONFIG))
+        app.middlewares.append(tailscale.middleware(CONFIG))
         self.client = TestClient(TestServer(app))
         self.addAsyncCleanup(self.client.close)
         await self.client.server.start_server(access_log=None)
@@ -164,12 +164,12 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
             transport = Mock()
             transport.get_extra_info.return_value = peer
             request = make_mocked_request("POST", TOKEN_PATH, {"Host": HOST}, transport=transport)
-            response = await gate.middleware(CONFIG)(request, None)
+            response = await tailscale.middleware(CONFIG)(request, None)
             self.assertEqual(response.status, 403)
         self.assertEqual(self.lookups, [])
 
     async def test_whois_fails_closed(self):
-        with patch.object(gate, "WHOIS_TIMEOUT", 0.1):
+        with patch.object(tailscale, "WHOIS_TIMEOUT", 0.1):
             for self.reply in (
                 web.Response(status=302, headers={"Location": "/localapi/v0/whois"}),
                 web.Response(text="invalid"),
@@ -179,12 +179,12 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertEqual((await self.raw("POST", TOKEN_PATH))[0], 403)
         self.assertEqual(len(self.lookups), 5)
-        with patch.object(gate, "TAILSCALED", gate.TAILSCALED + ".missing"):
+        with patch.object(tailscale, "TAILSCALED", tailscale.TAILSCALED + ".missing"):
             self.assertEqual((await self.raw("POST", TOKEN_PATH))[0], 403)
 
     async def test_stalled_mint_body(self):
         headers = f"x-goog-api-key: {KEY}\r\nContent-Length: 42\r\n"
-        with patch.object(gate, "MINT_TIMEOUT", 0.1):
+        with patch.object(tailscale, "MINT_TIMEOUT", 0.1):
             self.assertEqual((await self.raw("POST", TOKEN_PATH, headers))[0], 408)
 
     def test_bad_pins_prevent_startup(self):
@@ -200,4 +200,4 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
             {"phone": ["100.64.0.2/32"]},
         ):
             with self.assertRaises(ValueError):
-                gate.middleware(CONFIG | change)
+                tailscale.middleware(CONFIG | change)

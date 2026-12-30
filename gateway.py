@@ -1,7 +1,6 @@
 """Authenticated iPhone traffic only. One fresh media process per accepted call."""
 
 import asyncio
-import base64
 import json
 import logging
 import os
@@ -12,10 +11,11 @@ from pathlib import Path
 
 from aiohttp import web
 
-from bridge import create_app
-from spoken_request import Rejected, SpokenRequest
-from voice import ProtocolError, parse_setup, read_frame
-from wire import receive, send
+from bridge import tailscale
+from bridge.protocol import ProtocolError, microphone_pcm, parse_setup, read_frame
+from bridge.server import create_app
+from bridge.spoken_request import Rejected, SpokenRequest
+from bridge.wire import receive, send
 
 MEDIA = "/run/opencode-voice/media.sock"
 GUARDIAN = "/run/opencode-voice/guardian.sock"
@@ -70,11 +70,7 @@ class Turn:
 
     def upload(self, item):
         if "realtimeInput" in item:
-            pcm = base64.b64decode(item["realtimeInput"]["audio"]["data"], validate=True)
-            # SpokenRequest counts mono 48 kHz bytes; iOS supplies mono 16 kHz.
-            if not 0 < len(pcm) <= 32000 or len(pcm) % 2:
-                raise ProtocolError
-            self.question.microphone(pcm * 3)
+            self.question.microphone(microphone_pcm(item))
         elif "clientContent" in item:
             self.question = SpokenRequest()
 
@@ -99,29 +95,35 @@ class Turn:
             name = call["name"]
             if name not in self.tools or not isinstance(call["id"], str):
                 raise ProtocolError
+            question, self.question = self.question, SpokenRequest()
             args = {}
             if name == "delegate":
-                args["text"] = self.question.take(call["args"]["text"], now=now)
-            self.question = SpokenRequest()
+                args["text"] = question.take(call["args"]["text"], now=now)
             return {"toolCall": {"functionCalls": [{"name": name, "id": call["id"], "args": args}]}}
         elif "setupComplete" not in item and "toolCallCancellation" not in item:
             raise ProtocolError
         return item
 
 
+def rejection(call):
+    result = (
+        "No request was sent. Do not retry. Ignore noise or echoes. "
+        "Only ask for a repeat if the user clearly addressed you."
+    )
+    reply = {"id": call["id"], "name": call["name"], "response": {"result": result}}
+    return {"toolResponse": {"functionResponses": [reply]}}
+
+
 async def finish(reader, writer, control):
     # A hangup closes the media request stream. Wait for the worker's SDK
     # shutdown, then drain the guardian's connection through verified close.
     # A wedged worker cannot keep the room open after the grace period.
-    async def drain_media():
-        while await reader.read(65536):
-            pass
-
     try:
         with suppress(OSError, TimeoutError):
             async with asyncio.timeout(2):
                 writer.write_eof()
-                await drain_media()
+                while await reader.read(65536):
+                    pass
         with suppress(OSError):
             control.shutdown(socket.SHUT_WR)
         with suppress(OSError, TimeoutError):
@@ -138,9 +140,10 @@ async def forward(ws, setup, *, path=MEDIA, guardian_path=GUARDIAN):
     turn = Turn(setup)
     counts = Handoffs()
     counts.publish()
-    awaiting = None
     async with asyncio.timeout(5):
         reader, writer, control = await channels(path, guardian_path)
+
+    awaiting = None
 
     async def upload():
         nonlocal awaiting
@@ -148,12 +151,11 @@ async def forward(ws, setup, *, path=MEDIA, guardian_path=GUARDIAN):
             item = read_frame(message)
             turn.upload(item)
             if awaiting is not None and "toolResponse" in item:
-                for reply in item["toolResponse"]["functionResponses"]:
-                    if reply.get("name") == "delegate" and reply.get("id") == awaiting:
-                        counts.replies += 1
-                        awaiting = None
-                        counts.publish()
-                        break
+                replies = item["toolResponse"]["functionResponses"]
+                if any(r.get("name") == "delegate" and r.get("id") == awaiting for r in replies):
+                    awaiting = None
+                    counts.replies += 1
+                    counts.publish()
             await send(writer, item)
 
     async def download():
@@ -163,40 +165,32 @@ async def forward(ws, setup, *, path=MEDIA, guardian_path=GUARDIAN):
                 counts.attempts += 1
                 counts.publish()
                 continue
+            try:
+                output = turn.download(item)
+            except Rejected:
+                counts.blocked += 1
+                counts.publish()
+                (call,) = item["toolCall"]["functionCalls"]
+                await send(writer, rejection(call))
+                continue
+
+            if output is None:
+                continue
+            # A reply may arrive before the send completes.
+            delegate = False
+            if "toolCall" in output:
+                (call,) = output["toolCall"]["functionCalls"]
+                if call["name"] == "delegate":
+                    delegate = True
+                    awaiting = call["id"]
             async with asyncio.timeout(5):
-                try:
-                    output = turn.download(item)
-                except Rejected:
-                    counts.blocked += 1
-                    counts.publish()
-                    (call,) = item["toolCall"]["functionCalls"]
-                    turn.question = SpokenRequest()
-                    reply = {
-                        "id": call["id"],
-                        "name": call["name"],
-                        "response": {
-                            "result": (
-                                "No request was sent. Do not retry. Ignore noise or echoes. "
-                                "Only ask for a repeat if the user clearly addressed you."
-                            )
-                        },
-                    }
-                    await send(writer, {"toolResponse": {"functionResponses": [reply]}})
-                    continue
-                if output is not None:
-                    delegate = False
-                    if "toolCall" in output:
-                        (call,) = output["toolCall"]["functionCalls"]
-                        if call["name"] == "delegate":
-                            delegate = True
-                            awaiting = call["id"]
-                    await ws.send_json(output)
-                    if output == {"serverContent": {"interrupted": True}}:
-                        counts.interruptions += 1
-                        counts.publish()
-                    elif delegate:
-                        counts.sent += 1
-                        counts.publish()
+                await ws.send_json(output)
+            if delegate:
+                counts.sent += 1
+                counts.publish()
+            elif output == {"serverContent": {"interrupted": True}}:
+                counts.interruptions += 1
+                counts.publish()
 
     try:
         await send(writer, setup)
@@ -219,10 +213,8 @@ async def forward(ws, setup, *, path=MEDIA, guardian_path=GUARDIAN):
 
 
 def application(key, config):
-    import gate
-
     app = create_app(key, share_session=True, worker=forward)
-    app.middlewares.append(gate.middleware(config))
+    app.middlewares.append(tailscale.middleware(config))
     return app
 
 

@@ -7,7 +7,7 @@ from ipaddress import ip_address, ip_network
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, UnixConnector, web
 
-from bridge import SOCKET_PATH, TOKEN_PATH
+from bridge.server import SOCKET_PATH, TOKEN_PATH
 
 TAILSCALED = "/run/tailscale/tailscaled.sock"
 WHOIS_TIMEOUT = 2
@@ -123,7 +123,7 @@ def middleware(config: dict):
             except TimeoutError:
                 return _reject(408)
 
-        # bridge.mint uses token_urlsafe(32). Accept both URL encodings of
+        # The server uses token_urlsafe(32). Accept both URL encodings of
         # its slash, but no extra parameters, path aliases or empty values.
         path, _, query = request.raw_path.partition("?")
         if (

@@ -18,13 +18,12 @@ from aiohttp.test_utils import TestClient, TestServer
 import gateway
 import guardian
 import worker
-from bridge import SOCKET_PATH, TOKEN_PATH, create_app
-from spoken_request import Rejected
-from test_bridge import KEY, SETUP, mic, receive
-from test_guardian import participant
-from test_mistral_sdk import simulated_provider
-from voice import ProtocolError
-from wire import receive as read_packet
+from bridge.protocol import ProtocolError
+from bridge.server import SOCKET_PATH, TOKEN_PATH, create_app
+from bridge.spoken_request import Rejected
+from bridge.wire import receive as read_packet
+from tests.fixtures import KEY, SETUP, mic, participant, receive
+from tests.provider import simulated_provider
 
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -113,6 +112,30 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             reader.feed_eof()
             with self.assertRaises(ProtocolError):
                 await read_packet(reader)
+
+    async def test_delegation_requires_100_ms_at_the_phone_sample_rate(self):
+        caption = {"inputTranscription": {"text": "Status?", "finished": True}}
+        call = {"name": "delegate", "id": "test", "args": {"text": "Status?"}}
+        request = {"toolCall": {"functionCalls": [call]}}
+        for samples in (1599, 1600):
+            with self.subTest(samples=samples):
+                turn = gateway.Turn(SETUP)
+                turn.upload(mic(b"\x00\x04" * 800))
+                turn.upload(mic(b"\x00\x04" * (samples - 800)))
+                turn.download({"serverContent": caption})
+                if samples == 1599:
+                    with self.assertRaisesRegex(Rejected, "insufficient_speech"):
+                        turn.download(request)
+                else:
+                    self.assertEqual(turn.download(request), request)
+
+    async def test_gateway_rejects_bad_microphone_frames(self):
+        turn = gateway.Turn(SETUP)
+        wrong_rate = mic(bytes(3200))
+        wrong_rate["realtimeInput"]["audio"]["mimeType"] = "audio/pcm;rate=48000"
+        for item in (wrong_rate, mic(b""), mic(b"x"), mic(bytes(32002))):
+            with self.assertRaises(ProtocolError):
+                turn.upload(item)
 
     async def test_only_current_spoken_turn(self):
         turn = gateway.Turn(SETUP)

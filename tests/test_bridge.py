@@ -1,7 +1,6 @@
 """Loopback HTTP and WebSocket tests. No provider, microphone or user config."""
 
 import asyncio
-import base64
 import functools
 import json
 import math
@@ -15,64 +14,10 @@ from unittest.mock import patch
 from aiohttp import WSServerHandshakeError
 from aiohttp.test_utils import TestClient, TestServer
 
-import mistral_voice
-from bridge import SOCKET_PATH, TOKEN_PATH, create_app
-from voice import MODEL, Call, echo
-
-KEY = "test-fixture-" * 4
-SETUP = {
-    "model": MODEL,
-    "systemInstruction": {"parts": [{"text": "Private test context"}]},
-    "generationConfig": {
-        "responseModalities": ["AUDIO"],
-        "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Aoede"}}},
-    },
-    "inputAudioTranscription": {},
-    "outputAudioTranscription": {},
-    "tools": [
-        {
-            "functionDeclarations": [
-                {
-                    "name": "delegate",
-                    "description": "Send the request to the active session.",
-                    "parametersJsonSchema": {
-                        "type": "object",
-                        "properties": {"text": {"type": "string"}},
-                        "required": ["text"],
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "name": "end_voice_session",
-                    "description": "End this call.",
-                    "parametersJsonSchema": {
-                        "type": "object",
-                        "properties": {},
-                        "additionalProperties": False,
-                    },
-                },
-            ]
-        }
-    ],
-}
-
-
-def mic(raw):
-    return {
-        "realtimeInput": {
-            "audio": {"mimeType": "audio/pcm;rate=16000", "data": base64.b64encode(raw).decode()}
-        }
-    }
-
-
-def audio(frame):
-    part = frame["serverContent"]["modelTurn"]["parts"][0]["inlineData"]
-    assert part["mimeType"] == "audio/pcm;rate=24000"
-    return base64.b64decode(part["data"], validate=True)
-
-
-async def receive(ws):
-    return await asyncio.wait_for(ws.receive_json(), 2)
+from bridge import mistral
+from bridge.call import Call, echo
+from bridge.server import SOCKET_PATH, TOKEN_PATH, create_app
+from tests.fixtures import KEY, SETUP, audio, mic, receive
 
 
 class Room:
@@ -135,7 +80,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.room = Room()
         if backend is None:
             backend = functools.partial(
-                mistral_voice.session, sessions=self.room, function_tool=self.room.decorator
+                mistral.session, sessions=self.room, function_tool=self.room.decorator
             )
         app = create_app(KEY, backend, share_session=sharing, **options)
         self.client = TestClient(TestServer(app))
@@ -319,7 +264,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.start(sharing=True)
         ws = await self.dial()
         self.room.transcript("Check tests")
-        with patch("voice.TOOL_TIMEOUT", 0.05):
+        with patch("bridge.call.TOOL_TIMEOUT", 0.05):
             task = asyncio.create_task(self.room.handlers["delegate"](text="Check tests"))
             await receive(ws)
             call = (await receive(ws))["toolCall"]["functionCalls"][0]
@@ -348,7 +293,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             return await wait(tasks, timeout=timeout, return_when=return_when)
 
         await self.start(once=True)
-        with patch("voice.asyncio.wait", watch):
+        with patch("bridge.call.asyncio.wait", watch):
             ws = await self.dial()
             await ws.send_json(mic(bytes(640)))
             self.assertEqual(await asyncio.wait_for(self.room.inputs.get(), 1), bytes(1920))
@@ -602,7 +547,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 
         async def cycle():
             call = Call(SETUP, share_session=False)
-            async with mistral_voice.session(call, room, room.decorator):
+            async with mistral.session(call, room, room.decorator):
                 pass
 
         with patch.object(room, "close", slow_close):
@@ -620,10 +565,10 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         room = Room()
         with (
             patch.object(room, "close"),
-            patch("mistral_voice.CLOSE_TIMEOUT", 0.02),
+            patch("bridge.mistral.CLOSE_TIMEOUT", 0.02),
             self.assertLogs("voice-bridge", level="ERROR") as logs,
         ):
-            await asyncio.wait_for(mistral_voice.release(room, None), 1)
+            await asyncio.wait_for(mistral.release(room, None), 1)
         self.assertIn("cleanup timed out", str(logs.output))
 
     async def test_expired_creation_spends_one_attempt(self):
@@ -634,7 +579,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(self.room, "init", blocked),
-            patch("mistral_voice.CREATE_TIMEOUT", 0.02),
+            patch("bridge.mistral.CREATE_TIMEOUT", 0.02),
             self.assertLogs("voice-bridge", level="WARNING") as logs,
         ):
             ws = await self.dial(ready=False)

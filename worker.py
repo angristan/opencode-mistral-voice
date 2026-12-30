@@ -13,9 +13,10 @@ from urllib.parse import quote
 
 from aiohttp import WSMsgType
 
-import mistral_voice
-from voice import Call, ProtocolError
-from wire import receive, send
+from bridge import mistral
+from bridge.call import Call
+from bridge.protocol import ProtocolError
+from bridge.wire import receive, send
 
 CREATE = "/v1/audio/sessions"
 
@@ -147,7 +148,7 @@ async def backend(call, *, control_socket):
                 ) as sdk:
                     async with (
                         sdk,
-                        mistral_voice.session(call, sdk.audio.sessions, function_tool) as room,
+                        mistral.session(call, sdk.audio.sessions, function_tool) as room,
                     ):
                         async with asyncio.timeout(6):
                             await room._transport.wait_for_agent()

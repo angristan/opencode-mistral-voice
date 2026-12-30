@@ -4,7 +4,7 @@ import asyncio
 import json
 import struct
 
-from voice import ProtocolError
+from bridge.protocol import ProtocolError
 
 MAX_FRAME = 512 * 1024
 

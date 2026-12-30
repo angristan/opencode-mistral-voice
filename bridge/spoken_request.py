@@ -2,7 +2,10 @@
 
 import audioop
 
+from .protocol import CAPTION_TTL, INPUT_RATE
+
 MAX_QUESTION_BYTES = 4 * 1024
+MIN_VOICED_BYTES = INPUT_RATE * 2 // 10  # 100 ms of mono PCM16
 
 
 class Rejected(Exception):
@@ -29,36 +32,32 @@ class SpokenRequest:
             self._playback_start = self._voiced_bytes
 
     def microphone(self, pcm):
-        # 48 kHz mono signed 16-bit PCM, already validated by the gateway.
         if not self._spent and audioop.rms(pcm, 2) >= 80:
             self._voiced_bytes += len(pcm)
 
     def observe(self, content, *, now):
         """Consume one serverContent frame, including turns hidden from the phone."""
-        if isinstance(content, dict) and len(content) == 1:
-            match content:
-                case {"turnComplete": True}:
-                    self.end_turn()
-                    return
-                case {"interrupted": True}:
-                    # The first transcript can already be final when it interrupts
-                    # playback. Keep only the microphone activity during playback.
-                    start = self._playback_start
-                    overlap = self._voiced_bytes - start if start is not None else 0
-                    self.end_turn()
-                    self._voiced_bytes = overlap
-                    return
-                case {"inputTranscription": {"text": text, "finished": True} as caption} if (
-                    len(caption) == 2
-                ):
-                    self.final_segment(text, now=now)
-                    return
-                case {"modelTurn": _}:
-                    self.playback_started()
-                    return
-                case {"outputTranscription": _}:
-                    return
-        self._reject("invalid_event")
+        if not isinstance(content, dict) or len(content) != 1:
+            self._reject("invalid_event")
+        match content:
+            case {"turnComplete": True}:
+                self.end_turn()
+            case {"interrupted": True}:
+                # A final caption can interrupt playback. Keep only the overlapping audio.
+                start = self._playback_start
+                overlap = self._voiced_bytes - start if start is not None else 0
+                self.end_turn()
+                self._voiced_bytes = overlap
+            case {"inputTranscription": {"text": text, "finished": True} as caption} if (
+                len(caption) == 2
+            ):
+                self.final_segment(text, now=now)
+            case {"modelTurn": _}:
+                self.playback_started()
+            case {"outputTranscription": _}:
+                pass
+            case _:
+                self._reject("invalid_event")
 
     def _reject(self, reason):
         self._spent = True
@@ -82,7 +81,7 @@ class SpokenRequest:
             self._reject("invalid_segment")
         self._parts.append(text)
         # Match the worker's freshness check on the latest final segment.
-        self.expires_at = now + 10
+        self.expires_at = now + CAPTION_TTL
 
     def take(self, last_segment, *, now):
         """Accept the whole question once. Never extract a suffix from a longer request."""
@@ -90,7 +89,7 @@ class SpokenRequest:
             raise Rejected("already_attempted")
         self._spent = True
         parts, self._parts = self._parts, []
-        if not parts or self._voiced_bytes < 9600:  # 100 ms of voiced audio
+        if not parts or self._voiced_bytes < MIN_VOICED_BYTES:
             raise Rejected("insufficient_speech")
         if now >= self.expires_at:
             raise Rejected("expired")

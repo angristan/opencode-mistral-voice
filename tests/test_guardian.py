@@ -1,6 +1,5 @@
 """Offline guardian tests with a real Unix stream and synthetic HTTPS responses."""
 
-import base64
 import io
 import json
 import os
@@ -14,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import guardian
+from tests.fixtures import participant
 
 
 def tool(name):
@@ -27,15 +27,6 @@ def tool(name):
         },
         "timeout_ms": 30000,
     }
-
-
-def participant(**claims):
-    body = {
-        "exp": int(datetime.now(UTC).timestamp()) + 60,
-        "video": {"roomJoin": True, "room": "synthetic-room"},
-    } | claims
-    data = base64.urlsafe_b64encode(guardian.encode(body)).decode().rstrip("=")
-    return f"test.{data}.synthetic"
 
 
 class GuardianTest(unittest.TestCase):

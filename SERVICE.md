@@ -1,80 +1,70 @@
-# Repeated calls on Linux
+# Repeated calls with systemd and Tailscale
 
-The service supports one call at a time and always shares the iOS session
-context with Mistral. It uses systemd socket activation, Unix file descriptor
-passing and Tailscale Serve. These are integration requirements for operators
-writing their own units. Host configuration and enrollment are site-specific.
+The service accepts one call at a time and always shares the [iOS session context](README.md#delegation).
+You supply the systemd units, network policy and credentials.
 
-## Processes and sockets
+## Socket activation
 
-Run each role as a separate, unprivileged user. Use a read-only source tree
-and a Python environment with the dependencies in [pyproject.toml](pyproject.toml).
-Set the working directory to the source root. Only the media worker needs the
-`live` extra. Keep credentials, state and logs outside the source tree.
+Run each command as a separate unprivileged user from the read-only repository
+root. Install the base dependencies for the gateway and the `live` extra for
+the worker. The guardian uses only the Python standard library.
 
-| Entry point | Socket activation | Required access |
+| Command | ListenStream | Access |
 | --- | --- | --- |
-| `python -B -m gateway` | One listening socket, `ListenStream=127.0.0.1:988`, `Accept=no` | `bridge` and `device` systemd credentials, Tailscale LocalAPI, both worker sockets |
-| `python -B -m worker` | `/run/opencode-voice/media.sock`, `Accept=yes`, `StandardInput=socket` | Public LiveKit signaling and WebRTC media, DNS, a connected guardian stream received from the gateway |
-| `python -B -m guardian` | `/run/opencode-voice/guardian.sock`, `Accept=yes`, `StandardInput=socket` | `mistral` systemd credential, `StateDirectory=opencode-voice`, `StateDirectoryMode=0700`, HTTPS to `api.mistral.ai` |
+| `python -B -m gateway` | `127.0.0.1:988` | Tailscale LocalAPI, both Unix sockets, `bridge` and `device` credentials |
+| `python -B -m worker` | `/run/opencode-voice/media.sock` | DNS and public LiveKit signaling and media |
+| `python -B -m guardian` | `/run/opencode-voice/guardian.sock` | HTTPS to `api.mistral.ai`, `mistral` credential, persistent state |
 
-Use matching service templates for the two `Accept=yes` sockets. Permit only
-the gateway account to connect to them, for example with root-owned sockets,
-a gateway-only group and `SocketMode=0660`. Restrict worker access to local
-services and private networks. The worker receives a connected stream via
-`SCM_RIGHTS` and a short-lived participant grant. It should have no access
-to the Mistral API key, guardian state or Tailscale socket. Enforce these
-boundaries with OS permissions and network policy.
+Use `Accept=no` for the gateway. For each Unix socket, use `Accept=yes` and
+a matching service template with `StandardInput=socket`. Restrict both sockets
+to the gateway, for example with `SocketMode=0660` and a gateway-only group.
 
-Pass credentials with `LoadCredential=`. `bridge` contains the random key
-used in the [OpenCode model settings](README.md#connect-the-iphone), and
-`mistral` contains the provider API key. Keep debug and request logs disabled.
+The gateway passes one connected guardian stream to the worker via `SCM_RIGHTS`.
+Block worker access to local services, private networks, the Tailscale socket,
+guardian state and credentials. Allow DNS only through your chosen resolver.
 
-## Phone admission
+Use `LoadCredential=` for all three credentials. `bridge` holds the
+[OpenCode bridge key](README.md#connect-the-iphone), `mistral` holds the provider
+key, and `device` holds the JSON object below. Disable debug and request logs.
 
-Use Tailscale **TCP** forwarding from port 987 to `tcp://127.0.0.1:988`.
-The gateway requires that the local Tailscale daemon can resolve the original
-peer of each forwarded connection via WhoIs. An HTTP reverse proxy changes
-this relationship. Restrict access to this port to the server and phone.
-Use `http://<server-tailscale-ipv4>:987/v1beta` as the model's `baseURL`
-only inside that encrypted tailnet route. Do not expose it on a LAN or the
-public internet.
+## Phone access
 
-The `device` credential is a JSON object. Build it from verified tailnet
-records, independently checking the expected devices and phone owner:
+Forward Tailscale TCP port 987 to `tcp://127.0.0.1:988`. Restrict the port to
+the server and phone. Use `http://<server-tailscale-ipv4>:987/v1beta` as
+`baseURL` only on this encrypted route. An HTTP proxy breaks the gateway's
+[WhoIs check](bridge/tailscale.py) for the original peer.
+
+Build `device` from verified tailnet records. See the [test fixture](tests/test_tailscale.py)
+for an example. Hash each string as UTF-8 without a trailing newline and
+use lowercase hexadecimal digests.
 
 | Field | Value |
 | --- | --- |
 | `host` | Server Tailscale IPv4 followed by `:987` |
-| `self`, `phone` | Arrays of all canonical Tailscale IP addresses for each device, without prefix lengths |
-| `server_id`, `phone_id` | Lowercase hex SHA-256 of each device's stable node ID |
-| `owner` | Lowercase hex SHA-256 of the phone owner's exact `LoginName` |
+| `self`, `phone` | Each device's full array of canonical Tailscale IPs without prefix lengths |
+| `server_id`, `phone_id` | SHA-256 of each device's stable node ID |
+| `owner` | SHA-256 of the phone owner's exact `LoginName` |
 
-Hash UTF-8 bytes without a trailing newline. See the [synthetic fixture](test_gate.py)
-for the shape. Keep the file private. The [gate](gate.py) permits the server
-to mint tickets and the untagged phone to redeem them. Verify that direct
-loopback requests return 403 and that other devices cannot start calls.
+Only the server can mint tickets. Only the enrolled, untagged phone can redeem
+them. Verify direct loopback requests return 403 and other devices cannot call.
 
-## Handoffs and recovery
+## Diagnostics and recovery
 
-The [gateway](gateway.py) checks for at least 100 ms of microphone activity
-and a final transcript less than ten seconds old. It forwards the complete
-spoken turn up to 4 KiB of UTF-8. These checks cannot identify the speaker
-or guarantee that speech recognition was correct.
+The gateway requires 100 ms of microphone activity and a final caption less
+than ten seconds old. It forwards up to 4 KiB of UTF-8 and rejects longer
+turns. These checks cannot identify the speaker.
 
-With `NotifyAccess=main`, `systemctl show voice-gateway -p StatusText`
-reports counts for the current or last call: delegation attempts, gateway
-rejections, WebSocket sends, matching replies and playback interruptions.
-Attempts are best effort under load. Replies include errors and cancellations.
-Confirm actual execution in the chat.
+With `NotifyAccess=main`, `systemctl show voice-gateway -p StatusText` shows
+attempts, rejections, sends, matching replies and playback interruptions for
+the latest call. Attempts can be missed under load. Replies include errors
+and cancellations. Check the chat to confirm execution.
 
-The [guardian](guardian.py) creates `$STATE_DIRECTORY/active` before requesting
-a room. It releases that reservation only after a successful close and a
-follow-up GET showing `ended` and zero participants. A crash, ambiguous
-provider error or oversized response can leave the marker in place.
+Set `StateDirectory=opencode-voice` and `StateDirectoryMode=0700` on the
+guardian. It creates `$STATE_DIRECTORY/active` before requesting a room.
+It calls the close endpoint and checks for `ended` and zero participants
+before clearing the marker. The standalone SDK still uses the deprecated DELETE endpoint.
 
-If calls stay blocked, stop ingress, socket units and all active instances.
-Check [Mistral's session records](https://docs.mistral.ai/studio/audio/voice-agents/sessions)
-and close any orphaned room. Remove the marker only after verifying that no
-room remains active. Restart the sockets and ingress. Elapsed time and token
-expiry alone cannot establish closure.
+If the marker persists after hangup, stop ingress, socket units and all
+instances. [Check Mistral](https://docs.mistral.ai/studio/audio/voice-agents/sessions)
+and close any orphaned room. Remove the marker only after confirming no room
+is active, even if the token has expired. Restart the sockets and ingress.

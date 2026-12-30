@@ -4,11 +4,11 @@ import asyncio
 import unittest
 from types import SimpleNamespace
 
-from spoken_request import MAX_QUESTION_BYTES, Rejected, SpokenRequest
-from voice import Call
+from bridge.call import Call
+from bridge.spoken_request import MAX_QUESTION_BYTES, Rejected, SpokenRequest
 
 QUESTION = "Quel est le mot de test ?"
-SPEECH = b"\x00\x03" * 4800
+SPEECH = b"\x00\x03" * 1600
 
 
 class SpokenRequestTests(unittest.TestCase):

@@ -4,7 +4,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 
-from voice import TOOL_TIMEOUT, CallExpired
+from bridge.call import TOOL_TIMEOUT, CallExpired
 
 log = logging.getLogger("voice-bridge")
 CREATE_TIMEOUT = 10
